@@ -45,6 +45,12 @@ export interface LookupOptions {
 	keyId?: string;
 }
 
+/**
+ * A failed lookup can still carry `defs`: the list's definitions were fetched alongside the
+ * player's trophies, and are the same for every player, so the caller should keep them.
+ */
+export type GameTrophiesResult = Result<{ user: UserTrophyList; defs: TrophyListDefs | null }> & { defs?: TrophyListDefs };
+
 interface StoredTokens {
 	access: string;
 	accessExp: number;
@@ -104,7 +110,7 @@ export class PsnGateway extends DurableObject<Env> {
 	private slotChain: Promise<unknown> = Promise.resolve();
 	private inflight = new Map<string, { lane: Lane; p: Promise<Result<Views>> }>();
 	private inflightPresence = new Map<string, Promise<Result<Presence | null>>>();
-	private inflightTrophies = new Map<string, Promise<Result<{ user: UserTrophyList; defs: TrophyListDefs | null }>>>();
+	private inflightTrophies = new Map<string, Promise<GameTrophiesResult>>();
 	private auth = createPsnApiAuthProvider(TIMEOUT_MS);
 	private clients = { interactive: new HttpPsnClient(new LaneCaller(this, "interactive"), TIMEOUT_MS), background: new HttpPsnClient(new LaneCaller(this, "background"), TIMEOUT_MS) };
 	private counters = {
@@ -400,7 +406,7 @@ export class PsnGateway extends DurableObject<Env> {
 		npCommunicationId: string,
 		npServiceName: string,
 		opts: LookupOptions & { knownDefsVersion: string | null; hasDefs: boolean },
-	): Promise<Result<{ user: UserTrophyList; defs: TrophyListDefs | null }>> {
+	): Promise<GameTrophiesResult> {
 		const k = `${accountId}:${npCommunicationId}`;
 		const existing = this.inflightTrophies.get(k);
 		if (existing) {
@@ -416,20 +422,27 @@ export class PsnGateway extends DurableObject<Env> {
 		}
 		const c = this.clients[opts.lane];
 		const o = { interactive: opts.lane === "interactive" };
-		const p = settle(
+		// Definitions fetched for a player whose own trophies turned out to be unreadable (private): still worth keeping.
+		let orphanDefs: TrophyListDefs | undefined;
+		const p: Promise<GameTrophiesResult> = settle(
 			(async () => {
 				this.counters.gameTrophyFetches++;
 				if (!opts.hasDefs) {
 					this.counters.trophyDefsFetches++;
-					const [user, defs] = await Promise.all([c.getUserTrophies(accountId, npCommunicationId, npServiceName, o), c.getTrophyListDefs(npCommunicationId, npServiceName, o)]);
-					return { user, defs };
+					const [user, defs] = await Promise.allSettled([c.getUserTrophies(accountId, npCommunicationId, npServiceName, o), c.getTrophyListDefs(npCommunicationId, npServiceName, o)]);
+					if (user.status === "rejected") {
+						if (defs.status === "fulfilled") orphanDefs = defs.value;
+						throw user.reason;
+					}
+					if (defs.status === "rejected") throw defs.reason;
+					return { user: user.value, defs: defs.value };
 				}
 				const user = await c.getUserTrophies(accountId, npCommunicationId, npServiceName, o);
 				if (!user.trophySetVersion || user.trophySetVersion === opts.knownDefsVersion) return { user, defs: null };
 				this.counters.trophyDefsFetches++;
 				return { user, defs: await c.getTrophyListDefs(npCommunicationId, npServiceName, o) };
 			})(),
-		);
+		).then((r) => (!r.ok && orphanDefs ? { ...r, defs: orphanDefs } : r));
 		this.inflightTrophies.set(k, p);
 		p.finally(() => this.inflightTrophies.delete(k));
 		return p;
