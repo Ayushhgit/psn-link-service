@@ -437,9 +437,12 @@ export class PsnGateway extends DurableObject<Env> {
 
 	/**
 	 * Interactive trophy-list linking for up to 5 title IDs (1 Sony call), for a game the
-	 * background linker hasn't reached yet. Results are saved globally like the background ones.
+	 * background linker hasn't reached yet. Links that are found are saved globally like the
+	 * background ones. "No trophy list" is saved only for `ownedTitleIds`, the titles in this
+	 * player's library: Sony answers per player, so for a title they never played an empty answer
+	 * says nothing about the title, and marking it checked would stop it ever being linked.
 	 */
-	async linkTitlesNow(accountId: string, titleIds: string[], keyId?: string): Promise<Result<Record<string, string[]>>> {
+	async linkTitlesNow(accountId: string, titleIds: string[], keyId?: string, ownedTitleIds: string[] = []): Promise<Result<Record<string, string[]>>> {
 		if (keyId) {
 			const retryAfterMs = this.quota.take(keyId, Date.now());
 			if (retryAfterMs !== null) {
@@ -454,7 +457,11 @@ export class PsnGateway extends DurableObject<Env> {
 				const found = await this.clients.interactive.getTrophyListsForTitles(accountId, batch, { interactive: true });
 				const map = new Map<string, string[]>();
 				for (const l of found) map.set(l.titleId, [...new Set([...(map.get(l.titleId) ?? []), l.npCommunicationId])]);
-				await saveLinks(batch, map);
+				const owned = new Set(ownedTitleIds);
+				await saveLinks(
+					batch.filter((t) => map.has(t) || owned.has(t)),
+					map,
+				);
 				this.counters.titlesLinked += map.size;
 				return Object.fromEntries(map);
 			})(),

@@ -86,8 +86,12 @@ export async function saveLinks(checked: string[], found: Map<string, string[]>)
 	if (!checked.length) return;
 	const d = await db();
 	const t = now();
+	// COALESCE: a lookup that found nothing never erases a link an earlier lookup did find. The
+	// lookup is per player, so "nothing" can also mean this player has no trophies in the title.
 	await d.batch(
-		checked.map((tid) => d.prepare("UPDATE title_map SET np_communication_id = ?, trophy_checked_at = ? WHERE title_id = ?").bind(found.get(tid)?.join(",") ?? null, t, tid)),
+		checked.map((tid) =>
+			d.prepare("UPDATE title_map SET np_communication_id = COALESCE(?, np_communication_id), trophy_checked_at = ? WHERE title_id = ?").bind(found.get(tid)?.join(",") ?? null, t, tid),
+		),
 	);
 }
 

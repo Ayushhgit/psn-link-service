@@ -306,10 +306,10 @@ const TITLE_ID_RE = /^[A-Z]{4}\d{5}_\d{2}$/i;
 /** Anything resolveGameId / NP_COMM_ID_RE could accept; everything else is a 400 before any lookup. */
 const GAME_INPUT_RE = /^(C?\d{1,12}|T?[A-Z]{4}\d{5}_\d{2})$/;
 
-/** Find a player's game by gameId, concept ID or any regional/platform title ID. */
-async function findGame(items: GameCard[], input: string): Promise<GameCard | undefined> {
+/** Find a player's game by gameId, concept ID or any regional/platform title ID. `resolved` is the input's gameId when the caller already looked it up. */
+async function findGame(items: GameCard[], input: string, resolved?: string | null): Promise<GameCard | undefined> {
 	const raw = safeDecode(input).trim().toUpperCase();
-	const gameId = await resolveGameId(raw);
+	const gameId = resolved !== undefined ? resolved : await resolveGameId(raw);
 	return items.find((g) => g.gameId === gameId) ?? (TITLE_ID_RE.test(raw) ? items.find((g) => g.versions.some((v) => v.titleId === raw)) : undefined);
 }
 
@@ -360,8 +360,19 @@ async function listTrophies(c: Context<AppEnv>, accountId: string, list: TrophyL
 	return { user, defs: defs ?? cachedDefs?.value ?? null, cache: "miss" as const, fetchedAt: at };
 }
 
-/** Which of this player's trophy lists belong to a game given as gameId / concept / title ID / NPWR list ID. */
-async function listsForGame(c: Context<AppEnv>, accountId: string, items: TrophyListView[], input: string): Promise<{ gameId: string | null; lists: TrophyListView[] }> {
+/**
+ * Remembers that Sony was asked which trophy lists a game's titles have and none of them is one
+ * of this player's, in the views table like the other cache rows: nolist:v1:<accountId>:<game as asked>.
+ * It holds the titles asked about and which fetch of the player's trophy lists they were matched
+ * against. While both are unchanged the answer can't change, so Sony isn't asked again.
+ */
+const noTrophyListKey = (accountId: string, game: string) => `nolist:v1:${accountId}:${game}`;
+
+/**
+ * Which of this player's trophy lists belong to a game given as gameId / concept / title ID / NPWR list ID.
+ * `viewAt` says which fetch of the player's trophy lists `items` is (its fetchedAt).
+ */
+async function listsForGame(c: Context<AppEnv>, accountId: string, items: TrophyListView[], input: string, viewAt: string): Promise<{ gameId: string | null; lists: TrophyListView[] }> {
 	const raw = safeDecode(input).trim().toUpperCase();
 	if (!GAME_INPUT_RE.test(raw))
 		throw new ApiError(400, "INVALID_GAME", "game must be a gameId (c201511), a concept ID, a title ID (CUSA02557_00) or a trophy list ID (NPWR21085_00).");
@@ -371,7 +382,8 @@ async function listsForGame(c: Context<AppEnv>, accountId: string, items: Trophy
 	}
 	const gameId = await resolveGameId(raw);
 	const byNp = new Map(items.map((t) => [t.npCommunicationId, t]));
-	const fromCatalog = gameId ? ((await getGame(gameId))?.titleIds.flatMap((t) => t.trophyLists) ?? []) : [];
+	const catalog = gameId ? await getGame(gameId) : null;
+	const fromCatalog = catalog?.titleIds.flatMap((t) => t.trophyLists) ?? [];
 	const lists = new Map<string, TrophyListView>();
 	for (const t of items) if (gameId && t.gameId === gameId) lists.set(t.npCommunicationId, t);
 	for (const np of fromCatalog) if (byNp.has(np)) lists.set(np, byNp.get(np)!);
@@ -381,14 +393,24 @@ async function listsForGame(c: Context<AppEnv>, accountId: string, items: Trophy
 	const titleIds: string[] = [];
 	if (TITLE_ID_RE.test(raw)) titleIds.push(raw);
 	const games = await getView(c, "games", accountId, false);
-	const card = games.value.hidden ? undefined : await findGame(games.value.items, raw);
-	if (card) titleIds.push(...card.versions.map((v) => v.titleId));
-	if (!titleIds.length && gameId) titleIds.push(...((await getGame(gameId))?.titleIds.map((t) => t.titleId) ?? []));
+	const card = games.value.hidden ? undefined : await findGame(games.value.items, raw, gameId);
+	const owned = card?.versions.map((v) => v.titleId) ?? [];
+	titleIds.push(...owned);
+	if (!titleIds.length) titleIds.push(...(catalog?.titleIds.map((t) => t.titleId) ?? []));
 	if (!titleIds.length) return { gameId, lists: [] };
-	const r = await gateway().linkTitlesNow(accountId, titleIds.slice(0, 5), c.get("keyId"));
+	const ask = [...new Set(titleIds)].slice(0, 5);
+	const resolvedId = gameId ?? card?.gameId ?? null;
+
+	// Asked before, about the same titles, against the same fetch of this player's lists: still none.
+	const memoKey = noTrophyListKey(accountId, raw);
+	const asked = await readKey<{ viewAt: string; titleIds: string[] }>(memoKey);
+	if (asked && asked.value.viewAt === viewAt && asked.value.titleIds.join() === ask.join()) return { gameId: resolvedId, lists: [] };
+
+	const r = await gateway().linkTitlesNow(accountId, ask, c.get("keyId"), owned);
 	if (!r.ok && r.error.kind !== "private" && r.error.kind !== "not_found") unwrap(r);
 	for (const np of r.ok ? Object.values(r.data).flat() : []) if (byNp.has(np)) lists.set(np, byNp.get(np)!);
-	return { gameId: gameId ?? card?.gameId ?? null, lists: [...lists.values()] };
+	if (r.ok && !lists.size) c.executionCtx.waitUntil(writeKeys([{ key: memoKey, value: { viewAt, titleIds: ask } }]).catch((e) => console.error("storing no-trophy-list note failed", e)));
+	return { gameId: resolvedId, lists: [...lists.values()] };
 }
 
 app.get("/v1/psn/users/:id/games/:game/trophies", async (c) => {
@@ -400,7 +422,7 @@ app.get("/v1/psn/users/:id/games/:game/trophies", async (c) => {
 	const { value, meta } = await getView(c, "trophies", accountId, false);
 	if (value.hidden) throw new ApiError(403, "PSN_PRIVATE", "This player keeps their trophies private.");
 
-	const { gameId, lists } = await listsForGame(c, accountId, value.items, c.req.param("game"));
+	const { gameId, lists } = await listsForGame(c, accountId, value.items, c.req.param("game"), meta.fetchedAt);
 	if (!lists.length)
 		throw new ApiError(404, "NO_TROPHY_LIST", "This player has no trophies for that game: not played, or the game has no trophy list.");
 
