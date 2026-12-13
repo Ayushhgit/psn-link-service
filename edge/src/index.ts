@@ -7,7 +7,8 @@ import { db, l1Size, readKey, readView, trophyDefsKey, userTrophiesKey, writeKey
 import { getGame, resolveGameId, safeDecode } from "./catalog.ts";
 import type { PsnGateway, Result } from "./gateway.ts";
 import { buildGameTrophies, userListFresh } from "./trophies.ts";
-import { byName, byPlaytime, byRecent, type GameCard, type TrophyListView, type Views } from "./views.ts";
+import { byName, byRecent, type GameCard, type TrophyListView, type Views } from "./views.ts";
+import { Lru } from "./lru.ts";
 
 export { PsnGateway } from "./gateway.ts";
 
@@ -34,6 +35,7 @@ const BG_DEDUPE_MS = 30_000;
 const USER_TROPHIES_MAX_AGE_MS = 24 * 3600_000; // rarity % drifts slowly; earned state is keyed on lastUpdated
 const MAX_LISTS_PER_GAME = 4;
 const ACCOUNT_ID_RE = /^\d{5,24}$/;
+const ID_L1_TTL_MS = 60_000;
 
 type AppEnv = { Variables: { keyId: string } };
 
@@ -84,15 +86,24 @@ function unwrap<T>(r: Result<T>): T {
 
 // ---------------------------------------------------------------- id resolution
 
+/** Online IDs this isolate resolved in the last minute, in front of the `ids` table like L1 is in front of the views. */
+const idL1 = new Lru<{ accountId: string; onlineId: string }>(2000);
+
 /** onlineId (or numeric accountId) -> accountId. Cached 24 h; unknown IDs cached 10 min. */
 async function resolveId(raw: string): Promise<{ accountId: string; onlineId: string | null }> {
 	const id = safeDecode(raw).trim();
 	if (ACCOUNT_ID_RE.test(id)) return { accountId: id, onlineId: null };
 	if (!ONLINE_ID_RE.test(id)) throw new ApiError(400, "INVALID_ID", "PSN online IDs are 3-16 characters: letters, numbers, - and _, starting with a letter.");
 	const lower = id.toLowerCase();
+	const known = idL1.get(lower, now());
+	if (known) return known;
+	const keep = (ident: { accountId: string; onlineId: string }) => {
+		idL1.set(lower, ident, ID_L1_TTL_MS, now());
+		return ident;
+	};
 	const d = await db();
 	const hit = await d.prepare("SELECT account_id, online_id, fetched_at FROM ids WHERE online_lower = ?").bind(lower).first<{ account_id: string | null; online_id: string; fetched_at: number }>();
-	if (hit?.account_id && now() - hit.fetched_at < ID_TTL_MS) return { accountId: hit.account_id, onlineId: hit.online_id };
+	if (hit?.account_id && now() - hit.fetched_at < ID_TTL_MS) return keep({ accountId: hit.account_id, onlineId: hit.online_id });
 	if (hit && !hit.account_id && now() - hit.fetched_at < NOT_FOUND_TTL_MS) throw new ApiError(404, "PSN_NOT_FOUND", "No PSN account with that ID.");
 
 	const r = await gateway().resolve(id);
@@ -100,7 +111,7 @@ async function resolveId(raw: string): Promise<{ accountId: string; onlineId: st
 		await d.prepare("INSERT OR REPLACE INTO ids (online_lower, account_id, online_id, fetched_at) VALUES (?, NULL, ?, ?)").bind(lower, id, now()).run();
 	const ident = unwrap(r);
 	await d.prepare("INSERT OR REPLACE INTO ids (online_lower, account_id, online_id, fetched_at) VALUES (?, ?, ?, ?)").bind(lower, ident.accountId, ident.onlineId, now()).run();
-	return ident;
+	return keep(ident);
 }
 
 // ---------------------------------------------------------------- read path
@@ -285,9 +296,8 @@ app.get("/v1/psn/users/:id/games", async (c) => {
 	const { accountId } = await resolveId(c.req.param("id"));
 	const { value, meta } = await getView(c, "games", accountId, false);
 	if (value.hidden) return c.json({ hidden: true, total: 0, items: [], meta });
-	let list = includeApps ? value.items : value.items.filter((g) => g.isGame); // stored pre-sorted by playtime
+	let list = includeApps ? value.items : value.items.filter((g) => g.isGame); // stored pre-sorted by playtime, apps included
 	if (sort !== "playtime") list = [...list].sort(sort === "recent" ? byRecent : byName);
-	else if (includeApps) list = [...list].sort(byPlaytime);
 	return c.json({ hidden: false, total: list.length, complete: value.complete, limit, offset, items: list.slice(offset, offset + limit), meta });
 });
 
@@ -433,6 +443,8 @@ app.get("/v1/psn/compare", async (c) => {
 		inputs.map(async (input) => {
 			try {
 				const { accountId } = await resolveId(input);
+				// Read both views at once: each lands in L1, so the two lookups below don't wait on D1 one after the other.
+				await Promise.all([readView("card", accountId), readView("games", accountId)]);
 				const card = await getView(c, "card", accountId, false);
 				const games = await getView(c, "games", accountId, false);
 				return { input, accountId, card: card.value, games: games.value, meta: games.meta };
@@ -509,7 +521,7 @@ app.post("/v1/psn/presence", async (c) => {
 		throw new ApiError(400, "INVALID_INPUT", "accountIds must be 1-100 numeric PSN account IDs");
 	const map = unwrap(await gateway().presences(accountIds as string[]));
 	// feed the per-player presence cache too, so single lookups right after are free
-	c.executionCtx.waitUntil(Promise.all(Object.entries(map).map(([id, p]) => writePresence(id, { hidden: false, presence: p }))).catch(() => undefined));
+	c.executionCtx.waitUntil(writePresence(Object.entries(map).map(([id, p]) => [id, { hidden: false, presence: p }])).catch((e) => console.error("storing batch presence failed", e)));
 	return c.json({ presences: map, missing: (accountIds as string[]).filter((id) => !(id in map)), fetchedAt: new Date().toISOString() });
 });
 
