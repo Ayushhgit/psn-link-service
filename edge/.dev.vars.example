@@ -1,0 +1,10 @@
+# Local secrets for `npm run dev`. Copy to .dev.vars (git-ignored) and fill in.
+# For production, put the same keys in .env.production and deploy with:
+#   npx cf deploy --secrets-file .env.production
+
+# Keys your backend sends as "Authorization: Bearer <key>". Comma-separated for several clients.
+API_KEYS=
+# Bearer token for /v1/admin/*
+ADMIN_TOKEN=
+# PSN service account npsso (https://ca.account.sony.com/api/v1/ssocookie). Comma-separated for several.
+PSN_NPSSO=

@@ -51,33 +51,122 @@ your app (Steam login) ──JWT──▶ API ──reads──▶ Postgres ◀�
 
 ## Setup
 
+There are two deployable parts. Set up whichever you need:
+
+- **Link service** (repo root, Node): users link their PSN account in your app. Postgres-backed API + worker.
+- **psn-stats API** (`edge/`, Cloudflare Worker): look up any public player by online ID. Profile, games,
+  trophies, per-game trophies, presence. No user linking.
+
+Both need a PSN **service account** (below).
+
+### Prerequisites
+
+- Node.js 22 or newer (`node -v`). The edge worker wants 22.23+, 24.22+ or 26.12+.
+- Git.
+- For production: Postgres 14+ (or Docker) for the link service, a Cloudflare account for the edge worker.
+
+```bash
+git clone https://github.com/Ayushhgit/psn-link-service.git
+cd psn-link-service
+```
+
+### Get a PSN service account (npsso)
+
+1. Create a dedicated PSN account. **Not your personal one**: the unofficial API carries ban risk.
+2. Sign in at https://www.playstation.com with it.
+3. In the same browser open https://ca.account.sony.com/api/v1/ssocookie and copy the `npsso` value
+   (64 characters).
+4. Treat it like a password. It lasts about 60 days; renew before then (`/admin/status` warns 7 days early).
+
+If Sony asks the account to accept new terms, sign in at https://my.account.sony.com once and accept them,
+then get a fresh npsso.
+
+### Link service (local)
+
 ```bash
 npm install
 cp .env.example .env
 npm run gen:secrets >> .env       # fills TOKEN_ENC_KEY, JWT_SECRET, ADMIN_TOKEN (later lines win)
-npm run dev                       # API + worker; embedded Postgres (PGlite) in ./data
+npm run sa:add -- "bot 1"         # prompts for the npsso, so it never lands in shell history
+npm run dev                       # API + worker on http://localhost:3000, embedded Postgres (PGlite) in ./data
 ```
 
-Add a PSN **service account**:
-- Create a dedicated PSN account. **Not your personal one**, because the unofficial API carries ban risk.
-- Sign in at playstation.com, open https://ca.account.sony.com/api/v1/ssocookie and copy `npsso`.
-- Stop the dev server, then run the command below. It prompts for the npsso, so it never lands in shell history.
+- `sa:add` and the dev server can't run at the same time (PGlite is single-process). Stop the server first.
+- `npm run sa:add -- "bot 1" --clipboard` reads the npsso from the clipboard and clears it afterwards.
+- Add 2 or 3 service accounts for failover and more throughput. `npm run sa:list` shows them.
+- Keep `TOKEN_ENC_KEY` safe. Changing it makes stored npsso and tokens unreadable, and you'd have to add
+  the service accounts again.
+
+Check it works:
 
 ```bash
-npm run sa:add -- "bot 1"
+curl http://localhost:3000/healthz          # {"ok":true}
+npm test                                    # 141 tests, no network needed
 ```
 
-Add 2–3 service accounts for failover and more throughput.
+Dev demo: set `AUTH_DEV_HEADER=1` in `.env`, restart, then open http://localhost:3000/demo/.
 
-Dev demo: set `AUTH_DEV_HEADER=1`, then open http://localhost:3000/demo/.
+### Link service (production)
 
-### Production
 - Docker: `docker compose up -d --build` starts Postgres, the API and the worker; scale with
   `docker compose up -d --scale api=3`. Secrets come from `.env`.
-- Without Docker: set `DATABASE_URL=postgres://…` and `NODE_ENV=production`.
-- Run `npm run start:api` (scale horizontally) and `npm run start:worker` (1+ instances).
+- Without Docker: set `DATABASE_URL=postgres://user:pass@host:5432/db` and `NODE_ENV=production`
+  (PGlite is refused in production). Then run `npm run start:api` (scale horizontally) and
+  `npm run start:worker` (1+ instances).
 - Migrations run automatically on start, under an advisory lock.
+- Add service accounts through the admin API: `POST /admin/service-accounts` with
+  `Authorization: Bearer <ADMIN_TOKEN>` and `{"label":"bot 1","npsso":"…"}`.
 - Health checks: `GET /healthz` (liveness) and `GET /readyz` (DB).
+
+### psn-stats API (edge, local)
+
+```bash
+cd edge
+npm install
+cp .dev.vars.example .dev.vars    # then fill it in, see below
+npm run dev                       # prints the local URL
+```
+
+`.dev.vars` holds three secrets:
+
+| Key | What |
+|---|---|
+| `API_KEYS` | Keys your backend sends as `Authorization: Bearer <key>`. Comma-separated for several clients. |
+| `ADMIN_TOKEN` | Bearer token for `/v1/admin/*`. |
+| `PSN_NPSSO` | Service account npsso. Comma-separated for several accounts. |
+
+Generate random keys with:
+
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+```
+
+Check it works (replace the port with the one `npm run dev` printed):
+
+```bash
+curl http://localhost:5173/v1/health
+PSN_STATS_API_KEY=<one of API_KEYS> npm run smoke -- http://localhost:5173
+```
+
+The smoke test checks the API contract against real PSN data (about 3 Sony calls on a cold cache).
+
+### psn-stats API (edge, Cloudflare)
+
+```bash
+cd edge
+npx cf auth login
+npx cf deploy --secrets-file .env.production
+```
+
+- `.env.production` has the same three keys as `.dev.vars`, with production values. It's git-ignored.
+  Use different keys from dev.
+- The first deploy creates the D1 database (`psn-stats-db`) and the Durable Object. Tables are created
+  on first request.
+- Later deploys keep the uploaded secrets: plain `npx cf deploy` is enough.
+- More service accounts without a redeploy: `PUT /v1/admin/npsso` with `{"npsso":"…"}` and the admin token.
+- After a deploy run the smoke test against the new URL:
+  `PSN_STATS_API_KEY=<key> npm run smoke -- https://<your-worker>.workers.dev`.
+- Endpoint reference: `edge/API.md`. Design notes: `edge/ARCHITECTURE.md`.
 
 ## Integrating with your app
 
@@ -135,11 +224,14 @@ and dedupe on `id`: delivery is at-least-once.
 
 ## Tests
 
-`npm test` runs 111 tests on real Postgres semantics (PGlite) with a fake PSN. They cover:
+`npm test` runs 141 tests on real Postgres semantics (PGlite) with a fake PSN. They cover:
 - auth attacks and link races
 - 401/429/5xx/timeouts and schema drift
 - the cross-process rate limiter and token refresh races
 - queue crash recovery, batch presence fallback, and privacy/GDPR erasure
 - activity diffing, webhook signing/retries, and Sony auth failure modes (ToS, expired npsso)
+- per-game trophy parsing (from recorded Sony replies), hidden-trophy masking and cache freshness
 
-`npm run typecheck` runs the type checker. `npm run probe -- <onlineId>` pulls one real account through PSN and reports shapes, timings and request counts (writes `data/probe-*.json`).
+`npm run typecheck` runs the type checker. `npm run probe -- <onlineId>` pulls one real account through PSN and reports shapes, timings and request counts (writes `data/probe-*.json`). `npm run probe:trophies -- <onlineId>` does the same for per-game trophies.
+
+Edge worker: `cd edge && npm run typecheck`, and `npm run smoke` against a running deploy (see Setup).
