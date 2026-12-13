@@ -1,0 +1,43 @@
+{
+  "name": "psn-link-service",
+  "version": "1.0.0",
+  "description": "Link PlayStation accounts and serve PS5/PS4 stats for a gamer social app",
+  "scripts": {
+    "dev": "tsx watch src/main.ts all",
+    "start:api": "tsx src/main.ts api",
+    "start:worker": "tsx src/main.ts worker",
+    "start": "tsx src/main.ts all",
+    "test": "tsx --test --test-concurrency=1 test/*.test.ts src/**/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "gen:secrets": "tsx src/scripts/gen-secrets.ts",
+    "dev:token": "tsx src/scripts/dev-token.ts",
+    "sa:add": "tsx src/scripts/service-account.ts add",
+    "sa:rotate": "tsx src/scripts/service-account.ts rotate",
+    "sa:list": "tsx src/scripts/service-account.ts list",
+    "probe": "tsx src/scripts/probe.ts",
+    "probe:trophies": "tsx src/scripts/probe-trophies.ts"
+  },
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "dotenv": "^18.0.10",
+    "hono": "^4.13.23",
+    "pg": "^8.23.1",
+    "pino": "^10.4.0",
+    "psn-api": "^2.18.1",
+    "tsx": "^4.23.15",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.1",
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "pino-pretty": "^13.2.0",
+    "typescript": "^7.0.2"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  }
+}

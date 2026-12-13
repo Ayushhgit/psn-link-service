@@ -1,0 +1,108 @@
+import { env } from "cloudflare:workers";
+import { Lru } from "./lru.ts";
+import type { Views } from "./views.ts";
+
+/**
+ * Two-level cache for precomputed views.
+ *
+ *  L1  in-memory LRU per Worker isolate (60 s): no I/O at all for hot players.
+ *  L2  D1 table (durable, survives deploys): source of truth for "last good copy".
+ *
+ * Each player has 4 rows: card / games / trophies / presence, written together
+ * after a Sony fetch, so every endpoint reads only the few KB it needs.
+ */
+
+export type ViewKind = "card" | "games" | "trophies" | "presence";
+export interface Cached<T> {
+	value: T;
+	fetchedAt: number;
+}
+
+const L1_TTL_MS = 60_000;
+const l1 = new Lru<Cached<unknown>>(500);
+const now = () => Date.now();
+
+let schemaReady: Promise<unknown> | undefined;
+export function db() {
+	schemaReady ??= env.DB.batch([
+		env.DB.prepare("CREATE TABLE IF NOT EXISTS views (key TEXT PRIMARY KEY, value TEXT NOT NULL, fetched_at INTEGER NOT NULL)"),
+		env.DB.prepare("CREATE TABLE IF NOT EXISTS ids (online_lower TEXT PRIMARY KEY, account_id TEXT, online_id TEXT, fetched_at INTEGER NOT NULL)"),
+		env.DB.prepare(
+			"CREATE TABLE IF NOT EXISTS challenges (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, online_id TEXT NOT NULL, code TEXT NOT NULL, expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_attempt_at INTEGER)",
+		),
+		env.DB.prepare("DROP TABLE IF EXISTS cache"), // v1 single-blob cache, superseded by views
+		// global game catalog (see catalog.ts)
+		env.DB.prepare("CREATE TABLE IF NOT EXISTS games (game_id TEXT PRIMARY KEY, concept_id INTEGER, name TEXT NOT NULL, image_url TEXT, first_seen INTEGER NOT NULL)"),
+		env.DB.prepare(
+			"CREATE TABLE IF NOT EXISTS title_map (title_id TEXT PRIMARY KEY, game_id TEXT NOT NULL, np_communication_id TEXT, trophy_checked_at INTEGER)",
+		),
+		env.DB.prepare("CREATE INDEX IF NOT EXISTS title_map_game_idx ON title_map (game_id)"),
+	]).catch((e) => {
+		schemaReady = undefined;
+		throw e;
+	});
+	return schemaReady.then(() => env.DB);
+}
+
+/** Bump when the shape of a view changes: old rows are then ignored instead of served. */
+export const VIEW_SCHEMA = "v3";
+const key = (kind: ViewKind, accountId: string) => `${kind}:${VIEW_SCHEMA}:${accountId}`;
+
+export async function readView<T>(kind: ViewKind, accountId: string): Promise<Cached<T> | null> {
+	const k = key(kind, accountId);
+	const hit = l1.get(k, now()) as Cached<T> | undefined;
+	if (hit) return hit;
+	const row = await (await db()).prepare("SELECT value, fetched_at FROM views WHERE key = ?").bind(k).first<{ value: string; fetched_at: number }>();
+	if (!row) return null;
+	const c = { value: JSON.parse(row.value) as T, fetchedAt: row.fetched_at };
+	l1.set(k, c, L1_TTL_MS, now());
+	return c;
+}
+
+const UPSERT = "INSERT INTO views (key, value, fetched_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, fetched_at = excluded.fetched_at";
+
+export async function writeViews(accountId: string, v: Views) {
+	const at = Date.parse(v.fetchedAt) || now();
+	const rows: [ViewKind, unknown][] = [
+		["card", v.card],
+		["games", v.games],
+		["trophies", v.trophies],
+		["presence", v.presence],
+	];
+	const d = await db();
+	await d.batch(rows.map(([kind, value]) => d.prepare(UPSERT).bind(key(kind, accountId), JSON.stringify(value), at)));
+	for (const [kind, value] of rows) l1.set(key(kind, accountId), { value, fetchedAt: at }, L1_TTL_MS, now());
+}
+
+export async function writePresence(accountId: string, value: unknown) {
+	const at = now();
+	await (await db()).prepare(UPSERT).bind(key("presence", accountId), JSON.stringify(value), at).run();
+	l1.set(key("presence", accountId), { value, fetchedAt: at }, L1_TTL_MS, now());
+}
+
+/**
+ * Free-form cache rows in the same views table (pruned by the cron after 7 days):
+ *   tdefs:v1:<npCommunicationId>             trophy definitions, global
+ *   gtro:v1:<accountId>:<npCommunicationId>  one player's trophies for one list
+ */
+export const trophyDefsKey = (np: string) => `tdefs:v1:${np}`;
+export const userTrophiesKey = (accountId: string, np: string) => `gtro:v1:${accountId}:${np}`;
+
+export async function readKey<T>(k: string): Promise<Cached<T> | null> {
+	const hit = l1.get(k, now()) as Cached<T> | undefined;
+	if (hit) return hit;
+	const row = await (await db()).prepare("SELECT value, fetched_at FROM views WHERE key = ?").bind(k).first<{ value: string; fetched_at: number }>();
+	if (!row) return null;
+	const c = { value: JSON.parse(row.value) as T, fetchedAt: row.fetched_at };
+	l1.set(k, c, L1_TTL_MS, now());
+	return c;
+}
+
+export async function writeKeys(rows: { key: string; value: unknown }[], at = now()) {
+	if (!rows.length) return;
+	const d = await db();
+	await d.batch(rows.map((r) => d.prepare(UPSERT).bind(r.key, JSON.stringify(r.value), at)));
+	for (const r of rows) l1.set(r.key, { value: r.value, fetchedAt: at }, L1_TTL_MS, now());
+}
+
+export const l1Size = () => l1.size;

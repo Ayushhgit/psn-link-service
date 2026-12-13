@@ -1,0 +1,140 @@
+/**
+ * Pure scheduling logic for the PSN gateway (no Cloudflare imports, unit-tested from Node).
+ *
+ *  - Pool of service accounts, each with its own token bucket (~280 req / 15 min, burst 20).
+ *  - Two lanes: "interactive" (a user is waiting) can use every token;
+ *    "background" (cache refresh) may only use tokens above a reserve, and never waits.
+ *  - Accounts in cooldown (429) or dead (npsso rejected) are skipped; others take over.
+ *  - Per-API-key sliding-window quota on interactive cold lookups, so one client
+ *    can't spend everyone's Sony budget.
+ */
+
+export type Lane = "interactive" | "background";
+
+export interface SchedulerOptions {
+	ratePerSec: number;
+	burst: number;
+	/** tokens per account that background work may not touch */
+	reserve: number;
+	interactiveMaxWaitMs: number;
+}
+
+export interface AccountState {
+	id: string;
+	tokens: number;
+	at: number;
+	cooldownUntil: number;
+	dead: string | null;
+	requests: number;
+}
+
+export type Decision =
+	| { kind: "go"; accountId: string }
+	| { kind: "wait"; ms: number }
+	| { kind: "reject"; reason: "busy" | "rate_limited" | "unavailable"; retryAfterMs?: number; message: string };
+
+export class Scheduler {
+	readonly accounts = new Map<string, AccountState>();
+
+	constructor(private o: SchedulerOptions) {}
+
+	upsert(id: string, now: number) {
+		if (!this.accounts.has(id)) this.accounts.set(id, { id, tokens: this.o.burst, at: now, cooldownUntil: 0, dead: null, requests: 0 });
+		return this.accounts.get(id)!;
+	}
+
+	remove(id: string) {
+		this.accounts.delete(id);
+	}
+
+	private refill(a: AccountState, now: number) {
+		a.tokens = Math.min(this.o.burst, a.tokens + ((now - a.at) / 1000) * this.o.ratePerSec);
+		a.at = now;
+	}
+
+	/** Decide what one request in `lane` should do right now. Consumes a token on "go". */
+	decide(lane: Lane, now: number): Decision {
+		const all = [...this.accounts.values()];
+		const alive = all.filter((a) => !a.dead);
+		if (alive.length === 0)
+			return { kind: "reject", reason: "unavailable", message: all.length ? "All PSN service accounts need a new npsso" : "No PSN service account configured" };
+
+		const ready = alive.filter((a) => a.cooldownUntil <= now);
+		if (ready.length === 0) {
+			const wait = Math.min(...alive.map((a) => a.cooldownUntil - now));
+			if (lane === "background" || wait > this.o.interactiveMaxWaitMs)
+				return { kind: "reject", reason: "rate_limited", retryAfterMs: wait, message: "PSN is rate limiting every service account" };
+			return { kind: "wait", ms: wait };
+		}
+
+		for (const a of ready) this.refill(a, now);
+		const floor = lane === "background" ? this.o.reserve + 1 : 1;
+		const best = ready.reduce((x, y) => (y.tokens > x.tokens ? y : x));
+		if (best.tokens >= floor) {
+			best.tokens -= 1;
+			best.requests++;
+			return { kind: "go", accountId: best.id };
+		}
+		if (lane === "background") return { kind: "reject", reason: "busy", message: "No spare budget for background refresh" };
+		const wait = Math.ceil(((1 - best.tokens) / this.o.ratePerSec) * 1000);
+		if (wait > this.o.interactiveMaxWaitMs)
+			return { kind: "reject", reason: "busy", retryAfterMs: wait, message: "PlayStation lookups are busy; try again in a minute" };
+		return { kind: "wait", ms: wait };
+	}
+
+	cooldown(id: string, until: number) {
+		const a = this.accounts.get(id);
+		if (a) a.cooldownUntil = Math.max(a.cooldownUntil, until);
+	}
+
+	kill(id: string, reason: string) {
+		const a = this.accounts.get(id);
+		if (a) a.dead = reason;
+	}
+
+	revive(id: string) {
+		const a = this.accounts.get(id);
+		if (a) {
+			a.dead = null;
+			a.cooldownUntil = 0;
+		}
+	}
+
+	/** Total budget currently available across healthy accounts (for status). */
+	available(now: number) {
+		let t = 0;
+		for (const a of this.accounts.values()) {
+			if (a.dead || a.cooldownUntil > now) continue;
+			this.refill(a, now);
+			t += a.tokens;
+		}
+		return Math.floor(t);
+	}
+}
+
+/** Sliding-window counter per key: at most `limit` hits per `windowMs`. */
+export class KeyQuota {
+	private hits = new Map<string, number[]>();
+
+	constructor(
+		private limit: number,
+		private windowMs: number,
+	) {}
+
+	/** Records a hit and returns null, or returns ms until the key may try again. */
+	take(key: string, now: number): number | null {
+		const list = (this.hits.get(key) ?? []).filter((t) => now - t < this.windowMs);
+		if (list.length >= this.limit) {
+			this.hits.set(key, list);
+			return list[0]! + this.windowMs - now;
+		}
+		list.push(now);
+		this.hits.set(key, list);
+		if (this.hits.size > 10_000) this.prune(now);
+		return null;
+	}
+
+	private prune(now: number) {
+		for (const [k, v] of this.hits) if (!v.some((t) => now - t < this.windowMs)) this.hits.delete(k);
+	}
+}

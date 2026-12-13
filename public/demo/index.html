@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>PSN link – dev demo</title>
+<link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+<main>
+  <h1>Link your PlayStation account</h1>
+  <p class="dim">Dev demo (AUTH_DEV_HEADER=1). In your app, send the user's JWT instead of a user ID.</p>
+
+  <section class="card">
+    <label for="uid">Act as app user</label>
+    <input id="uid" value="steam_demo_1" />
+  </section>
+
+  <section class="card" id="stepStart">
+    <h2>1. Your PSN online ID</h2>
+    <div class="row">
+      <div><input id="onlineId" placeholder="e.g. Hakoom" autocomplete="off" maxlength="16" /></div>
+      <button id="btnStart">Get code</button>
+    </div>
+    <div class="msg" id="msgStart"></div>
+  </section>
+
+  <section class="card hidden" id="stepVerify">
+    <h2>2. Prove it's yours</h2>
+    <div>Add this to your PSN <b>About Me</b>:</div>
+    <div class="code" id="code"></div>
+    <ol id="instructions"></ol>
+    <button id="btnVerify">Verify</button>
+    <span class="dim small" id="expires"></span>
+    <div class="msg" id="msgVerify"></div>
+  </section>
+
+  <section class="card hidden" id="stepLinked">
+    <div class="row center">
+      <div class="head" id="head"></div>
+      <div class="presence"><span class="dot" id="dot"></span><span id="presence" class="dim">…</span></div>
+    </div>
+    <div class="warn hidden" id="privacy"></div>
+    <div class="dim small" id="syncState"></div>
+    <div class="stats" id="stats"></div>
+    <h2>Most played</h2>
+    <div class="games" id="mostPlayed"></div>
+    <h2>Recently played</h2>
+    <div class="games" id="recent"></div>
+    <div class="row gap">
+      <button class="ghost" id="btnRefresh">Refresh from PSN</button>
+      <button class="ghost" id="btnVis">Make private</button>
+      <button class="ghost" id="btnUnlink">Unlink &amp; delete data</button>
+    </div>
+    <div class="msg" id="msgLinked"></div>
+  </section>
+</main>
+<script src="./app.js"></script>
+</body>
+</html>

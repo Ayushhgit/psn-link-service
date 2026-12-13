@@ -1,0 +1,41 @@
+# Local/prod-like stack: Postgres + API (scale with --scale api=N) + worker.
+# Secrets come from .env (npm run gen:secrets). DATABASE_URL is set here.
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: psn
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-psn-dev-only}
+      POSTGRES_DB: psn
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U psn -d psn"]
+      interval: 5s
+      retries: 20
+
+  api:
+    build: .
+    command: ["node", "--import", "tsx", "src/main.ts", "api"]
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      AUTH_DEV_HEADER: "0"
+      DATABASE_URL: postgres://psn:${POSTGRES_PASSWORD:-psn-dev-only}@db:5432/psn
+    ports: ["3000:3000"]
+    depends_on: { db: { condition: service_healthy } }
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: ["node", "--import", "tsx", "src/main.ts", "worker"]
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      AUTH_DEV_HEADER: "0"
+      DATABASE_URL: postgres://psn:${POSTGRES_PASSWORD:-psn-dev-only}@db:5432/psn
+    depends_on: { db: { condition: service_healthy } }
+    restart: unless-stopped
+    stop_grace_period: 45s
+
+volumes:
+  pgdata:
