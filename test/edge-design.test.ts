@@ -145,6 +145,21 @@ describe("scheduler: a background job is admitted whole or not at all", () => {
 		assert.equal(new Grant().take(), undefined, "an interactive fetch prepays nothing and is only counted");
 	});
 
+	test("capacity is what full buckets hold above the reserve, on usable accounts only", () => {
+		const s = new Scheduler(opts); // burst 10, reserve 4
+		assert.equal(s.backgroundCapacity(0), 0, "no accounts");
+		s.upsert("a", 0);
+		s.upsert("b", 0);
+		assert.equal(s.backgroundCapacity(0), 12);
+		assert.equal(s.reserveBackground(12, 0)?.length, 12, "a job of exactly that size is admitted on full buckets");
+		assert.equal(s.backgroundCapacity(0), 12, "capacity is about the pool, not what is left right now");
+		s.cooldown("a", 60_000);
+		assert.equal(s.backgroundCapacity(1), 6);
+		s.kill("b", "npsso rejected");
+		assert.equal(s.backgroundCapacity(1), 0);
+		assert.deepEqual(s.reserveBackground(0, 1), [], "nothing to prepay: the requests are then admitted, or refused, one by one");
+	});
+
 	test("refills before deciding, so a job waits out a short dry spell", () => {
 		const s = new Scheduler(opts); // 1 token / s
 		s.upsert("a", 0);

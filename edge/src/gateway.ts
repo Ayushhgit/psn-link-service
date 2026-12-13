@@ -298,7 +298,9 @@ export class PsnGateway extends DurableObject<Env> {
 	private async fetchAdmitted(accountId: string, lane: Lane): Promise<Views> {
 		let slots: string[] = [];
 		if (lane === "background") {
-			const reserved = this.scheduler.reserveBackground(this.fetchCost.get(accountId) ?? DEFAULT_FETCH_COST, Date.now());
+			// A library so large that its fetch needs more than the pool can ever spare prepays what it can.
+			const need = Math.min(this.fetchCost.get(accountId) ?? DEFAULT_FETCH_COST, this.scheduler.backgroundCapacity(Date.now()));
+			const reserved = this.scheduler.reserveBackground(need, Date.now());
 			if (!reserved) throw new PsnError("busy", "No spare budget for background refresh");
 			slots = reserved;
 		}

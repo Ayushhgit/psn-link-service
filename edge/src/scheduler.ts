@@ -109,6 +109,16 @@ export class Scheduler {
 		return slots;
 	}
 
+	/**
+	 * The most slots reserveBackground() can ever grant at once: what full buckets hold above the
+	 * reserve, over the accounts that are usable now. A job that needs more than this can only
+	 * prepay this many; its remaining requests are admitted one by one as the buckets refill.
+	 */
+	backgroundCapacity(now: number): number {
+		const usable = [...this.accounts.values()].filter((a) => !a.dead && a.cooldownUntil <= now).length;
+		return usable * Math.max(0, Math.floor(this.o.burst - this.o.reserve));
+	}
+
 	/** Hand back a slot that reserveBackground() gave out and the job did not use. */
 	release(id: string) {
 		const a = this.accounts.get(id);
