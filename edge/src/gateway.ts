@@ -38,6 +38,9 @@ const TITLES_PAGE = 800;
 const TITLES_MAX_PAGES = 3;
 const TROPHY_LINK_TITLES_PER_FETCH = 20; // = 4 Sony calls, background lane only
 
+/** How long an account ID that Sony doesn't know is answered without asking again: as long as an unknown online ID. */
+const UNKNOWN_ACCOUNT_MS = 10 * 60_000;
+
 export type Result<T> = { ok: true; data: T } | { ok: false; error: { kind: PsnErrorKind; message: string; retryAfterMs?: number } };
 export interface LookupOptions {
 	lane: Lane;
@@ -249,8 +252,20 @@ export class PsnGateway extends DurableObject<Env> {
 		return settle(this.clients.interactive.resolveOnlineId(onlineId, { interactive: true }));
 	}
 
+	/**
+	 * accountId -> until when Sony's "no such account" is taken as read. An online ID that doesn't
+	 * exist is remembered by the Worker for 10 minutes; a numeric account ID skipped that, so every
+	 * request for one that doesn't exist made the five Sony calls again.
+	 */
+	private unknownUntil = new Map<string, number>();
+
 	/** Fetch everything for one player and return precomputed views. Coalesced per player. */
 	async stats(accountId: string, opts: LookupOptions): Promise<Result<Views>> {
+		const unknownUntil = this.unknownUntil.get(accountId);
+		if (unknownUntil !== undefined) {
+			if (Date.now() < unknownUntil) return { ok: false, error: { kind: "not_found", message: "No PSN account with that ID" } };
+			this.unknownUntil.delete(accountId);
+		}
 		const existing = this.inflight.get(accountId);
 		// join an in-flight fetch unless we're interactive and it's a background one that may give up
 		if (existing && !(opts.lane === "interactive" && existing.lane === "background")) {
@@ -273,6 +288,11 @@ export class PsnGateway extends DurableObject<Env> {
 		this.inflight.set(accountId, entry);
 		p.finally(() => {
 			if (this.inflight.get(accountId) === entry) this.inflight.delete(accountId);
+		});
+		void p.then((r) => {
+			if (r.ok || r.error.kind !== "not_found") return;
+			if (this.unknownUntil.size >= 5000) this.unknownUntil.clear();
+			this.unknownUntil.set(accountId, Date.now() + UNKNOWN_ACCOUNT_MS);
 		});
 		return p;
 	}
