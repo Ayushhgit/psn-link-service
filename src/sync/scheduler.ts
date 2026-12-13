@@ -8,8 +8,12 @@ import { PRIORITY, type JobQueue } from "./jobs.js";
  * Periodic housekeeping. Only one process runs it at a time (lease row),
  * so running several workers never doubles the schedule.
  */
+/** Retention deletes scan whole tables and nothing waits on them: hourly, not on every 30 s tick. */
+const RETENTION_EVERY_MS = 3600_000;
+
 export class Scheduler {
   private timer?: NodeJS.Timeout;
+  private lastRetentionAt = 0;
   private readonly holder = randomBytes(6).toString("hex");
 
   constructor(
@@ -59,7 +63,7 @@ export class Scheduler {
         ORDER BY a.last_viewed_at DESC LIMIT 2000`,
       [this.cfg.SYNC_HOT_WINDOW_MIN, this.cfg.SYNC_PRESENCE_EVERY_SEC],
     );
-    for (const r of hot.rows) await this.queue.enqueue(r.account_id, "presence", PRIORITY.presenceViewed);
+    await this.queue.enqueueMany(hot.rows.map((r) => r.account_id), "presence", PRIORITY.presenceViewed);
 
     // 2. Daily full syncs, oldest first, only while the queue is healthy.
     const backlog = await this.queue.backlog();
@@ -72,21 +76,24 @@ export class Scheduler {
           ORDER BY a.last_full_sync_at ASC NULLS FIRST LIMIT $2`,
         [this.cfg.SYNC_FULL_EVERY_HOURS, Math.min(100, this.cfg.SYNC_MAX_BACKLOG - backlog)],
       );
-      for (const r of due.rows) await this.queue.enqueue(r.account_id, "full_sync", PRIORITY.scheduled);
+      await this.queue.enqueueMany(due.rows.map((r) => r.account_id), "full_sync", PRIORITY.scheduled);
       scheduled = due.rows.length;
     }
 
-    // 3. Retention.
-    await this.db.query(`DELETE FROM link_challenges WHERE expires_at < now() - interval '1 day'`);
-    await this.db.query(`DELETE FROM link_events WHERE at < now() - interval '180 days'`);
-    await this.db.query(
-      `DELETE FROM psn_accounts a WHERE NOT EXISTS (SELECT 1 FROM psn_links l WHERE l.account_id = a.account_id)`,
-    );
-    await this.db.query(
-      `DELETE FROM sync_jobs j WHERE NOT EXISTS (SELECT 1 FROM psn_links l WHERE l.account_id = j.account_id)
-         AND (j.locked_until IS NULL OR j.locked_until < now())`,
-    );
-    await this.db.query(`DELETE FROM sync_jobs WHERE dead AND updated_at < now() - interval '14 days'`);
+    // 3. Retention, on this process's first tick as leader and hourly after.
+    if (Date.now() - this.lastRetentionAt >= RETENTION_EVERY_MS) {
+      await this.db.query(`DELETE FROM link_challenges WHERE expires_at < now() - interval '1 day'`);
+      await this.db.query(`DELETE FROM link_events WHERE at < now() - interval '180 days'`);
+      await this.db.query(
+        `DELETE FROM psn_accounts a WHERE NOT EXISTS (SELECT 1 FROM psn_links l WHERE l.account_id = a.account_id)`,
+      );
+      await this.db.query(
+        `DELETE FROM sync_jobs j WHERE NOT EXISTS (SELECT 1 FROM psn_links l WHERE l.account_id = j.account_id)
+           AND (j.locked_until IS NULL OR j.locked_until < now())`,
+      );
+      await this.db.query(`DELETE FROM sync_jobs WHERE dead AND updated_at < now() - interval '14 days'`);
+      this.lastRetentionAt = Date.now();
+    }
 
     if (hot.rows.length || scheduled) this.log.debug({ presence: hot.rows.length, fullSyncs: scheduled, backlog }, "scheduler tick");
   }

@@ -68,26 +68,26 @@ export class StatsService {
 
   async profile(viewerId: string, targetId: string) {
     const r = await this.target(viewerId, targetId);
-    await this.touch(r, true);
+    const gamesShown = r.games_visible !== false;
 
-    const agg = await this.db.query<{
-      total: number;
-      ps5: number;
-      ps4: number;
-      total_seconds: string;
-    }>(
-      `SELECT count(*)::int AS total,
-              count(*) FILTER (WHERE platform = 'PS5')::int AS ps5,
-              count(*) FILTER (WHERE platform = 'PS4')::int AS ps4,
-              coalesce(sum(play_seconds), 0)::text AS total_seconds
-         FROM psn_games WHERE account_id = $1 AND is_game`,
-      [r.account_id],
-    );
-    const a = agg.rows[0]!;
-    const [mostPlayed, recentlyPlayed] = await Promise.all([
-      this.gamesQuery(r.account_id, "playtime", 6, 0, false),
-      this.gamesQuery(r.account_id, "recent", 6, 0, false),
+    // Marking the view and the three game reads don't depend on each other: together, not one
+    // after another. A player who hides their games has none stored, so those reads are skipped.
+    const [, agg, mostPlayed, recentlyPlayed] = await Promise.all([
+      this.touch(r, true),
+      gamesShown
+        ? this.db.query<{ total: number; ps5: number; ps4: number; total_seconds: string }>(
+            `SELECT count(*)::int AS total,
+                    count(*) FILTER (WHERE platform = 'PS5')::int AS ps5,
+                    count(*) FILTER (WHERE platform = 'PS4')::int AS ps4,
+                    coalesce(sum(play_seconds), 0)::text AS total_seconds
+               FROM psn_games WHERE account_id = $1 AND is_game`,
+            [r.account_id],
+          )
+        : null,
+      gamesShown ? this.gamesQuery(r.account_id, "playtime", 6, 0, false) : [],
+      gamesShown ? this.gamesQuery(r.account_id, "recent", 6, 0, false) : [],
     ]);
+    const a = agg?.rows[0];
 
     return {
       onlineId: r.online_id,
@@ -95,7 +95,7 @@ export class StatsService {
       isPlus: !!r.is_plus,
       trophies: r.trophies_visible === false ? null : r.trophy_summary,
       games:
-        r.games_visible === false
+        !a
           ? null
           : {
               total: a.total,

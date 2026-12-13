@@ -22,6 +22,15 @@ export const PRIORITY = {
 
 const LOCK_SECONDS = 120;
 
+/** What enqueueing a job that already exists does to it. */
+const ON_REQUEUE = `ON CONFLICT (account_id, kind) DO UPDATE SET
+         priority  = LEAST(sync_jobs.priority, EXCLUDED.priority),
+         run_after = CASE WHEN sync_jobs.dead THEN EXCLUDED.run_after ELSE LEAST(sync_jobs.run_after, EXCLUDED.run_after) END,
+         rerun     = sync_jobs.rerun OR (sync_jobs.locked_until IS NOT NULL AND sync_jobs.locked_until > now()),
+         dead      = false,
+         attempts  = CASE WHEN sync_jobs.dead THEN 0 ELSE sync_jobs.attempts END,
+         updated_at = now()`;
+
 /**
  * Postgres-backed queue.
  *  - (account_id, kind) is unique: enqueueing twice just bumps priority/run_after.
@@ -36,14 +45,20 @@ export class JobQueue {
     await this.db.query(
       `INSERT INTO sync_jobs (account_id, kind, priority, run_after)
        VALUES ($1, $2, $3, now() + make_interval(secs => $4))
-       ON CONFLICT (account_id, kind) DO UPDATE SET
-         priority  = LEAST(sync_jobs.priority, EXCLUDED.priority),
-         run_after = CASE WHEN sync_jobs.dead THEN EXCLUDED.run_after ELSE LEAST(sync_jobs.run_after, EXCLUDED.run_after) END,
-         rerun     = sync_jobs.rerun OR (sync_jobs.locked_until IS NOT NULL AND sync_jobs.locked_until > now()),
-         dead      = false,
-         attempts  = CASE WHEN sync_jobs.dead THEN 0 ELSE sync_jobs.attempts END,
-         updated_at = now()`,
+       ${ON_REQUEUE}`,
       [accountId, kind, priority, delaySec],
+    );
+  }
+
+  /** enqueue() for many accounts in one statement: the scheduler's sweeps queue up to 2,000 at a time. */
+  async enqueueMany(accountIds: string[], kind: JobKind, priority: number) {
+    const ids = [...new Set(accountIds)];
+    if (ids.length === 0) return;
+    await this.db.query(
+      `INSERT INTO sync_jobs (account_id, kind, priority, run_after)
+       SELECT account_id, $2::text, $3::int, now() FROM unnest($1::text[]) AS account_id
+       ${ON_REQUEUE}`,
+      [ids, kind, priority],
     );
   }
 
@@ -106,6 +121,25 @@ export class JobQueue {
           [job.id],
         );
       else await q.query(`DELETE FROM sync_jobs WHERE id = $1::bigint`, [job.id]);
+    });
+  }
+
+  /**
+   * complete() for a batch of jobs in one transaction: a presence batch finishes up to 100 at once.
+   * As with complete(), a job that was asked for again while it ran is kept and released to run
+   * now, and a job this worker no longer holds is left to whoever does.
+   */
+  async completeMany(jobs: Job[], workerId: string) {
+    if (jobs.length === 0) return;
+    const ids = jobs.map((j) => j.id);
+    await this.db.tx(async (q) => {
+      await q.query(`DELETE FROM sync_jobs WHERE id = ANY($1::bigint[]) AND locked_by = $2 AND NOT rerun`, [ids, workerId]);
+      await q.query(
+        `UPDATE sync_jobs SET rerun = false, attempts = 0, locked_by = NULL, locked_until = NULL,
+                run_after = now(), last_error = NULL, updated_at = now()
+          WHERE id = ANY($1::bigint[]) AND locked_by = $2 AND rerun`,
+        [ids, workerId],
+      );
     });
   }
 
