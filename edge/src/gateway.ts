@@ -3,7 +3,7 @@ import { createPsnApiAuthProvider, type PsnTokens } from "../../src/psn/auth.ts"
 import type { CallOptions, TokenCaller } from "../../src/psn/caller.ts";
 import { HttpPsnClient, type PlayedGame, type Presence, type TrophyListDefs, type TrophyTitle, type UserTrophyList } from "../../src/psn/client.ts";
 import { PsnError, type PsnErrorKind } from "../../src/psn/errors.ts";
-import { KeyQuota, Scheduler, type Lane } from "./scheduler.ts";
+import { Grant, KeyQuota, Scheduler, type Lane } from "./scheduler.ts";
 import { writeViews } from "./cache.ts";
 import { loadLinks, recordCatalog, saveLinks, uncheckedTitles } from "./catalog.ts";
 import { buildViews, type StatsBundle, type TrophyLinks, type Views } from "./views.ts";
@@ -37,6 +37,8 @@ const GAMES_MAX_PAGES = 10; // 2000 titles
 const TITLES_PAGE = 800;
 const TITLES_MAX_PAGES = 3;
 const TROPHY_LINK_TITLES_PER_FETCH = 20; // = 4 Sony calls, background lane only
+/** Sony calls a player fetch is assumed to need until one has been counted: the five reads plus one extra page. */
+const DEFAULT_FETCH_COST = 6;
 
 export type Result<T> = { ok: true; data: T } | { ok: false; error: { kind: PsnErrorKind; message: string; retryAfterMs?: number } };
 export interface LookupOptions {
@@ -91,9 +93,10 @@ class LaneCaller implements TokenCaller {
 	constructor(
 		private gw: PsnGateway,
 		private lane: Lane,
+		private grant?: Grant,
 	) {}
 	call<T>(fn: (token: string) => Promise<T>, o?: CallOptions) {
-		return this.gw.runOnPool(fn, this.lane, o);
+		return this.gw.runOnPool(fn, this.lane, o, this.grant);
 	}
 }
 
@@ -181,7 +184,14 @@ export class PsnGateway extends DurableObject<Env> {
 	}
 
 	/** Pick an account for one request (serialized so bucket math is race-free). */
-	private acquire(lane: Lane): Promise<Account> {
+	private acquire(lane: Lane, grant?: Grant): Promise<Account> {
+		// A slot the fetch already paid for: use it unless that account went down since.
+		const prepaid = grant?.take();
+		if (prepaid) {
+			const state = this.scheduler.accounts.get(prepaid);
+			const acc = this.accounts.get(prepaid);
+			if (acc && state && !state.dead && state.cooldownUntil <= Date.now()) return Promise.resolve(acc);
+		}
 		const run = async (): Promise<Account> => {
 			for (;;) {
 				const d = this.scheduler.decide(lane, Date.now());
@@ -199,11 +209,11 @@ export class PsnGateway extends DurableObject<Env> {
 	}
 
 	/** Run one PSN request with pacing, failover, 401 refresh and 429 cooldown. */
-	async runOnPool<T>(fn: (token: string) => Promise<T>, lane: Lane, o: CallOptions = {}): Promise<T> {
+	async runOnPool<T>(fn: (token: string) => Promise<T>, lane: Lane, o: CallOptions = {}, grant?: Grant): Promise<T> {
 		const max = o.maxAttempts ?? 3;
 		let last: PsnError | undefined;
 		for (let attempt = 1; attempt <= max; attempt++) {
-			const acc = await this.acquire(lane);
+			const acc = await this.acquire(lane, grant);
 			let token: string;
 			try {
 				token = await this.accessToken(acc);
@@ -265,7 +275,7 @@ export class PsnGateway extends DurableObject<Env> {
 			}
 		}
 		this.counters.lookups[opts.lane]++;
-		const p = settle(this.fetchViews(accountId, opts.lane)).then((r) => {
+		const p = settle(this.fetchAdmitted(accountId, opts.lane)).then((r) => {
 			if (!r.ok && opts.lane === "background" && (r.error.kind === "busy" || r.error.kind === "rate_limited")) this.counters.backgroundSkipped++;
 			return r;
 		});
@@ -277,8 +287,36 @@ export class PsnGateway extends DurableObject<Env> {
 		return p;
 	}
 
-	private async fetchViews(accountId: string, lane: Lane): Promise<Views> {
-		const c = this.clients[lane];
+	/** accountId -> Sony calls its last fetch made, so a background refresh knows what to reserve */
+	private fetchCost = new Map<string, number>();
+
+	/**
+	 * One player fetch with its Sony calls counted. A background fetch first takes every slot it
+	 * is expected to need, or is skipped before any call is made: admitted call by call, a fetch
+	 * that runs out of spare budget halfway has already spent its first calls for nothing.
+	 */
+	private async fetchAdmitted(accountId: string, lane: Lane): Promise<Views> {
+		let slots: string[] = [];
+		if (lane === "background") {
+			const reserved = this.scheduler.reserveBackground(this.fetchCost.get(accountId) ?? DEFAULT_FETCH_COST, Date.now());
+			if (!reserved) throw new PsnError("busy", "No spare budget for background refresh");
+			slots = reserved;
+		}
+		const grant = new Grant(slots);
+		let done = false;
+		try {
+			const views = await this.fetchViews(accountId, lane, new HttpPsnClient(new LaneCaller(this, lane, grant), TIMEOUT_MS));
+			done = true;
+			return views;
+		} finally {
+			for (const id of grant.rest()) this.scheduler.release(id);
+			// A fetch that failed still shows how many calls it takes at least (a library with more pages than assumed).
+			if (this.fetchCost.size >= 5000) this.fetchCost.clear();
+			this.fetchCost.set(accountId, done ? grant.used : Math.max(grant.used, this.fetchCost.get(accountId) ?? 0));
+		}
+	}
+
+	private async fetchViews(accountId: string, lane: Lane, c: HttpPsnClient = this.clients[lane]): Promise<Views> {
 		const o = { interactive: lane === "interactive" };
 		// The five reads are independent, so they run in parallel: a cold lookup costs about one
 		// Sony round trip instead of five. Every call still takes a slot from the scheduler first,

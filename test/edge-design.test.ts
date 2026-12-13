@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { Lru } from "../edge/src/lru.ts";
-import { KeyQuota, Scheduler } from "../edge/src/scheduler.ts";
+import { Grant, KeyQuota, Scheduler } from "../edge/src/scheduler.ts";
 import { buildViews, type StatsBundle } from "../edge/src/views.ts";
 import { game, title } from "./helpers.js";
 
@@ -67,6 +67,90 @@ describe("scheduler: lanes, pool, failover", () => {
 			return n;
 		};
 		assert.equal(count(two), 2 * count(one));
+	});
+});
+
+describe("scheduler: a background job is admitted whole or not at all", () => {
+	test("takes every slot when the spare budget covers the job, and leaves the reserve", () => {
+		const s = new Scheduler(opts);
+		s.upsert("a", 0);
+		assert.deepEqual(s.reserveBackground(6, 0), ["a", "a", "a", "a", "a", "a"]);
+		assert.equal(s.accounts.get("a")!.tokens, 4, "exactly the reserve is left");
+		assert.equal(s.accounts.get("a")!.requests, 6);
+		assert.equal(s.reserveBackground(1, 0), null, "nothing spare any more");
+		let fg = 0;
+		while (s.decide("interactive", 0).kind === "go") fg++;
+		assert.equal(fg, 4, "interactive still has the reserve");
+	});
+
+	test("takes nothing when the job doesn't fit", () => {
+		const s = new Scheduler(opts);
+		const a = s.upsert("a", 0);
+		a.tokens = 7; // 3 above the reserve
+		assert.equal(s.reserveBackground(5, 0), null);
+		assert.equal(a.tokens, 7, "no slot was spent on a job that can't finish");
+		assert.equal(a.requests, 0);
+		assert.equal(s.reserveBackground(3, 0)?.length, 3, "a job that fits is still admitted");
+	});
+
+	test("call-by-call admission would have sent part of the job to Sony for nothing", () => {
+		const s = new Scheduler(opts);
+		s.upsert("a", 0).tokens = 7;
+		let sent = 0;
+		for (let i = 0; i < 5; i++) if (s.decide("background", 0).kind === "go") sent++;
+		assert.equal(sent, 3, "3 of 5 calls go out, the other 2 are refused and the fetch fails");
+	});
+
+	test("spreads a job over the pool and skips accounts that are down", () => {
+		const s = new Scheduler(opts);
+		s.upsert("a", 0);
+		s.upsert("b", 0);
+		const slots = s.reserveBackground(12, 0)!;
+		assert.deepEqual([slots.filter((id) => id === "a").length, slots.filter((id) => id === "b").length], [6, 6]);
+		assert.equal(s.reserveBackground(1, 0), null);
+
+		const t = new Scheduler(opts);
+		t.upsert("a", 0);
+		t.upsert("b", 0);
+		t.upsert("c", 0);
+		t.cooldown("a", 60_000);
+		t.kill("b", "npsso rejected");
+		assert.deepEqual(new Set(t.reserveBackground(6, 0)), new Set(["c"]));
+		assert.equal(t.reserveBackground(1, 0), null, "cooling and dead accounts lend nothing");
+	});
+
+	test("unused slots go back, never above the burst", () => {
+		const s = new Scheduler(opts);
+		const a = s.upsert("a", 0);
+		const slots = s.reserveBackground(6, 0)!;
+		for (const id of slots.slice(0, 2)) s.release(id);
+		assert.equal(a.tokens, 6);
+		assert.equal(a.requests, 4);
+		for (let i = 0; i < 20; i++) s.release("a");
+		assert.equal(a.tokens, 10, "capped at the burst");
+		assert.equal(a.requests, 0);
+		s.release("gone"); // an account removed meanwhile: nothing to hand back to
+	});
+
+	test("a grant hands out its prepaid slots, counts every request, and returns what's left", () => {
+		const g = new Grant(["a", "b"]);
+		assert.deepEqual([g.take(), g.take()].sort(), ["a", "b"]);
+		assert.equal(g.take(), undefined, "past the prepaid slots the request is admitted on its own");
+		assert.equal(g.used, 3);
+		assert.deepEqual(g.rest(), []);
+		const unused = new Grant(["a", "a", "a"]);
+		unused.take();
+		assert.deepEqual(unused.rest(), ["a", "a"]);
+		assert.deepEqual(unused.rest(), [], "handed back once");
+		assert.equal(new Grant().take(), undefined, "an interactive fetch prepays nothing and is only counted");
+	});
+
+	test("refills before deciding, so a job waits out a short dry spell", () => {
+		const s = new Scheduler(opts); // 1 token / s
+		s.upsert("a", 0);
+		assert.ok(s.reserveBackground(6, 0));
+		assert.equal(s.reserveBackground(3, 2_000), null, "2 s later: only 2 spare");
+		assert.equal(s.reserveBackground(3, 3_000)?.length, 3);
 	});
 });
 
