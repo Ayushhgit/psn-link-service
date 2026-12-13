@@ -9,7 +9,8 @@ import type { Views } from "./views.ts";
  *  L2  D1 table (durable, survives deploys): source of truth for "last good copy".
  *
  * Each player has 4 rows: card / games / trophies / presence, written together
- * after a Sony fetch, so every endpoint reads only the few KB it needs.
+ * after a Sony fetch, so every endpoint reads only the few KB it needs. The gateway
+ * writes them (writeViews); a Worker isolate only reads, and keeps what it read in L1.
  */
 
 export type ViewKind = "card" | "games" | "trophies" | "presence";
@@ -61,17 +62,26 @@ export async function readView<T>(kind: ViewKind, accountId: string): Promise<Ca
 
 const UPSERT = "INSERT INTO views (key, value, fetched_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, fetched_at = excluded.fetched_at";
 
+const VIEW_KINDS: ViewKind[] = ["card", "games", "trophies", "presence"];
+
+/**
+ * Store a player's four views in D1. Called by the gateway, which has no L1 of its own to
+ * fill: a Worker isolate picks the new rows up on its next read (see forgetViews).
+ */
 export async function writeViews(accountId: string, v: Views) {
 	const at = Date.parse(v.fetchedAt) || now();
-	const rows: [ViewKind, unknown][] = [
-		["card", v.card],
-		["games", v.games],
-		["trophies", v.trophies],
-		["presence", v.presence],
-	];
 	const d = await db();
-	await d.batch(rows.map(([kind, value]) => d.prepare(UPSERT).bind(key(kind, accountId), JSON.stringify(value), at)));
-	for (const [kind, value] of rows) l1.set(key(kind, accountId), { value, fetchedAt: at }, L1_TTL_MS, now());
+	await d.batch(VIEW_KINDS.map((kind) => d.prepare(UPSERT).bind(key(kind, accountId), JSON.stringify(v[kind]), at)));
+}
+
+/** Keep one view this isolate was just handed, so the next request for it does no I/O. */
+export function rememberView(kind: ViewKind, accountId: string, value: unknown, fetchedAt: number) {
+	l1.set(key(kind, accountId), { value, fetchedAt }, L1_TTL_MS, now());
+}
+
+/** Drop this isolate's copies of a player's views: they were just rewritten in D1. */
+export function forgetViews(accountId: string) {
+	for (const kind of VIEW_KINDS) l1.delete(key(kind, accountId));
 }
 
 export async function writePresence(accountId: string, value: unknown) {

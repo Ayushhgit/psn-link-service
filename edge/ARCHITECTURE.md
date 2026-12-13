@@ -18,8 +18,9 @@ player lookup costs about 6 requests. So the design question is not "how do we s
                    │                 │  per-API-key fair-use quota (cold lookups / 5 min)
                    │                 │  lane: interactive | background
                    │                 │  scheduler: account pool, token buckets, cooldowns
-                   │                 └──► Sony (m.np.playstation.com …)
-                   │  5. write views to D1 + L1
+                   │                 ├──► Sony (m.np.playstation.com …)
+                   │                 └─ writes all four views to D1, returns the one that was asked for
+                   │  5. keep that view in L1
                    └─ stale? respond now, refresh via waitUntil (background lane)
 
  cron (every 6 h) ──► keep every account's refresh token alive, prune old rows
@@ -47,6 +48,11 @@ sorting. This also keeps the Worker well inside the free plan's 10 ms CPU budget
 **Two cache levels.** L1 is an in-memory LRU in each Worker isolate (500 entries, 60 s), so a hot player
 costs zero I/O. L2 is D1: durable, shared by every isolate, and the "last good copy" we fall back to
 when Sony is down (up to 7 days).
+
+**The gateway stores what it fetches.** It writes the views to D1 and hands the Worker only the one it
+asked for, so the Worker never serialises a whole library. It also remembers for 60 s that it stored a
+player: an isolate still holding an older copy in L1 is told to read D1 instead of triggering a second
+Sony fetch.
 
 **Priority lanes.** Each account keeps a reserve of 6 requests that background refreshes may not use,
 and background work never waits; if there's no spare budget it's skipped and tried on a later view. A
