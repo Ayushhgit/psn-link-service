@@ -84,7 +84,7 @@ export class Worker {
     const jobs = [first, ...(await this.queue.claimMore(this.id, "presence", PRESENCE_BATCH_SIZE - 1))];
     try {
       await this.syncer.presenceSyncMany(jobs.map((j) => j.account_id));
-      for (const j of jobs) await this.queue.complete(j, this.id);
+      await this.queue.completeMany(jobs, this.id);
       m.jobs.inc({ kind: "presence", outcome: "done" }, jobs.length);
     } catch (e) {
       for (const j of jobs) await this.onError(j, e);

@@ -162,6 +162,51 @@ describe("worker + queue", () => {
     assert.equal(after.rows.length, 1, "kept for a rerun instead of being lost");
   });
 
+  test("enqueueing many at once does to each what enqueueing one does", async () => {
+    const { c, db } = await linked();
+    await c.queue.enqueue("a", "presence", PRIORITY.scheduled);
+    await c.queue.enqueue("b", "presence", PRIORITY.verifyFollowUp);
+    await c.queue.enqueue("c", "presence", PRIORITY.scheduled);
+    await db.query("UPDATE sync_jobs SET dead = true, attempts = 8 WHERE account_id = 'c'");
+    const running = (await c.queue.claim("w1"))!; // b: the most urgent
+    assert.equal(running.account_id, "b");
+
+    await c.queue.enqueueMany(["a", "b", "c", "d", "d"], "presence", PRIORITY.presenceViewed);
+    await c.queue.enqueueMany([], "presence", PRIORITY.presenceViewed);
+    const j = await db.query<{ account_id: string; priority: number; rerun: boolean; dead: boolean; attempts: number }>(
+      "SELECT account_id, priority, rerun, dead, attempts FROM sync_jobs WHERE kind = 'presence' ORDER BY account_id",
+    );
+    assert.deepEqual(j.rows, [
+      { account_id: "a", priority: PRIORITY.presenceViewed, rerun: false, dead: false, attempts: 0 }, // more urgent now
+      { account_id: "b", priority: PRIORITY.verifyFollowUp, rerun: true, dead: false, attempts: 1 }, // running: runs again after
+      { account_id: "c", priority: PRIORITY.presenceViewed, rerun: false, dead: false, attempts: 0 }, // revived
+      { account_id: "d", priority: PRIORITY.presenceViewed, rerun: false, dead: false, attempts: 0 }, // new, once
+    ]);
+    assert.equal((await db.query("SELECT 1 FROM sync_jobs WHERE kind = 'full_sync'")).rows.length, 0, "only the kind asked for");
+  });
+
+  test("completing a batch removes the done, keeps reruns, and leaves jobs another worker took over", async () => {
+    const { c, db } = await linked();
+    for (const id of ["a", "b", "c", "d"]) await c.queue.enqueue(id, "presence", PRIORITY.presenceViewed);
+    const first = (await c.queue.claim("w1"))!;
+    const jobs = [first, ...(await c.queue.claimMore("w1", "presence", 2))];
+    assert.equal(jobs.length, 3);
+    const [done, again, lost] = jobs as [typeof first, typeof first, typeof first];
+    await c.queue.enqueue(again.account_id, "presence", PRIORITY.manualRefresh); // asked for again mid-run
+    await db.query("UPDATE sync_jobs SET locked_by = 'w2' WHERE id = $1::bigint", [lost.id]); // lock expired, w2 has it
+
+    await c.queue.completeMany(jobs, "w1");
+    await c.queue.completeMany([], "w1");
+    const left = await db.query<{ account_id: string; locked_by: string | null; rerun: boolean; attempts: number; ready: boolean }>(
+      "SELECT account_id, locked_by, rerun, attempts, run_after <= now() AS ready FROM sync_jobs ORDER BY account_id",
+    );
+    const by = new Map(left.rows.map((r) => [r.account_id, r]));
+    assert.equal(by.has(done.account_id), false, "done: gone");
+    assert.deepEqual(by.get(again.account_id), { account_id: again.account_id, locked_by: null, rerun: false, attempts: 0, ready: true }, "rerun: released to run now");
+    assert.equal(by.get(lost.account_id)!.locked_by, "w2", "another worker's: untouched");
+    assert.equal(left.rows.length, 3, "and the job that was never claimed is still queued");
+  });
+
   test("two workers never process the same job", async () => {
     const { c } = await linked();
     await c.queue.enqueue("2002", "full_sync", PRIORITY.scheduled);
@@ -198,6 +243,25 @@ describe("scheduler", () => {
     const j = await db.query<{ kind: string }>("SELECT kind FROM sync_jobs ORDER BY kind");
     assert.deepEqual(j.rows.map((r) => r.kind), ["full_sync", "presence"]);
     assert.equal((await db.query("SELECT 1 FROM psn_accounts WHERE account_id = '999'")).rows.length, 0);
+  });
+
+  test("queues every due account in one sweep, and cleans up hourly rather than on every tick", async () => {
+    const { c, db } = await linked();
+    for (let i = 0; i < 30; i++) {
+      await db.query("INSERT INTO psn_accounts (account_id, online_id, last_viewed_at) VALUES ($1, $2, now())", [`50${i}`, `Hot${i}`]);
+      await db.query("INSERT INTO psn_links (user_id, account_id, online_id) VALUES ($1, $2, $3)", [`hot${i}`, `50${i}`, `Hot${i}`]);
+    }
+    await db.query("UPDATE psn_accounts SET last_viewed_at = now()");
+    await c.scheduler.tick();
+    const n = await db.query<{ kind: string; n: number }>("SELECT kind, count(*)::int AS n FROM sync_jobs GROUP BY kind ORDER BY kind");
+    assert.deepEqual(n.rows, [{ kind: "full_sync", n: 31 }, { kind: "presence", n: 31 }]);
+
+    await db.query("INSERT INTO psn_accounts (account_id, online_id) VALUES ('999', 'Orphan')");
+    await c.scheduler.tick();
+    assert.equal((await db.query("SELECT 1 FROM psn_accounts WHERE account_id = '999'")).rows.length, 1, "retention ran on the first tick; not again within the hour");
+    (c.scheduler as unknown as { lastRetentionAt: number }).lastRetentionAt = Date.now() - 3600_001;
+    await c.scheduler.tick();
+    assert.equal((await db.query("SELECT 1 FROM psn_accounts WHERE account_id = '999'")).rows.length, 0, "an hour on, it runs again");
   });
 
   test("only one scheduler is leader at a time", async () => {
