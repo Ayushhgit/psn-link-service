@@ -84,10 +84,24 @@ export function forgetViews(accountId: string) {
 	for (const kind of VIEW_KINDS) l1.delete(key(kind, accountId));
 }
 
-export async function writePresence(accountId: string, value: unknown) {
+export async function writePresence(accountId: string, value: unknown): Promise<void>;
+/** Many players at once (the batch endpoint): one statement and one round trip, not one per player. */
+export async function writePresence(players: [accountId: string, value: unknown][]): Promise<void>;
+export async function writePresence(who: string | [string, unknown][], value?: unknown) {
+	const players: [string, unknown][] = typeof who === "string" ? [[who, value]] : who;
+	if (!players.length) return;
 	const at = now();
-	await (await db()).prepare(UPSERT).bind(key("presence", accountId), JSON.stringify(value), at).run();
-	l1.set(key("presence", accountId), { value, fetchedAt: at }, L1_TTL_MS, now());
+	const d = await db();
+	if (players.length === 1) await d.prepare(UPSERT).bind(key("presence", players[0]![0]), JSON.stringify(players[0]![1]), at).run();
+	else
+		await d
+			.prepare(
+				// The WHERE is required: without one, SQLite reads the ON of ON CONFLICT as a join condition of the SELECT.
+				"INSERT INTO views (key, value, fetched_at) SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), ? FROM json_each(?) WHERE true ON CONFLICT(key) DO UPDATE SET value = excluded.value, fetched_at = excluded.fetched_at",
+			)
+			.bind(at, JSON.stringify(players.map(([accountId, v]) => [key("presence", accountId), JSON.stringify(v)])))
+			.run();
+	for (const [accountId, v] of players) l1.set(key("presence", accountId), { value: v, fetchedAt: at }, L1_TTL_MS, now());
 }
 
 /**
