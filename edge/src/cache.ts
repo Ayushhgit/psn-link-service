@@ -91,9 +91,9 @@ export async function writePresence(accountId: string, value: unknown) {
 }
 
 /**
- * Free-form cache rows in the same views table (pruned by the cron after 7 days):
- *   tdefs:v1:<npCommunicationId>             trophy definitions, global
- *   gtro:v1:<accountId>:<npCommunicationId>  one player's trophies for one list
+ * Free-form cache rows in the same views table:
+ *   tdefs:v1:<npCommunicationId>             trophy definitions, global (pruned by the cron after 90 days)
+ *   gtro:v1:<accountId>:<npCommunicationId>  one player's trophies for one list (pruned after 7 days)
  */
 export const trophyDefsKey = (np: string) => `tdefs:v1:${np}`;
 export const userTrophiesKey = (accountId: string, np: string) => `gtro:v1:${accountId}:${np}`;

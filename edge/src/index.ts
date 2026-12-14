@@ -32,6 +32,10 @@ const MIN_VERIFY_GAP_MS = 5_000;
 const FRESH_MIN_AGE_MS = 60_000;
 const BG_DEDUPE_MS = 30_000;
 const USER_TROPHIES_MAX_AGE_MS = 24 * 3600_000; // rarity % drifts slowly; earned state is keyed on lastUpdated
+// Trophy definitions are written once per game and replaced when its trophySetVersion moves, so
+// pruning them with the 7-day player rows made every game cost its Sony calls again each week.
+// The row's age is from when it was fetched, not last read: a game is refetched every 90 days at most.
+const TROPHY_DEFS_MAX_AGE_MS = 90 * 86400_000;
 const MAX_LISTS_PER_GAME = 4;
 const ACCOUNT_ID_RE = /^\d{5,24}$/;
 
@@ -360,6 +364,8 @@ async function listTrophies(c: Context<AppEnv>, accountId: string, list: TrophyL
 		knownDefsVersion: cachedDefs?.value.trophySetVersion ?? null,
 	});
 	if (!r.ok) {
+		// The gateway fetched this game's definitions before learning the player's trophies can't be read: keep them for the next player.
+		if (r.defs) c.executionCtx.waitUntil(writeKeys([{ key: trophyDefsKey(np), value: r.defs }]).catch((e) => console.error("storing trophy definitions failed", np, e)));
 		if (r.error.kind === "private") throw new ApiError(403, "PSN_PRIVATE", "This player keeps their trophies private.");
 		if (cachedUser && cachedDefs && now() - cachedUser.fetchedAt < STALE_MAX_MS && RETRYABLE.has(r.error.kind))
 			return { user: cachedUser.value, defs: cachedDefs.value, cache: "stale" as const, fetchedAt: cachedUser.fetchedAt };
@@ -595,7 +601,9 @@ export default {
 		console.log("psn keepAlive", JSON.stringify(r));
 		const d = await db();
 		await d.batch([
-			d.prepare("DELETE FROM views WHERE fetched_at < ?").bind(now() - STALE_MAX_MS),
+			// rows in `views`: a player's views and trophies (7 days), and trophy definitions (tdefs:…, see trophyDefsKey)
+			d.prepare("DELETE FROM views WHERE fetched_at < ? AND key NOT LIKE 'tdefs:%'").bind(now() - STALE_MAX_MS),
+			d.prepare("DELETE FROM views WHERE fetched_at < ? AND key LIKE 'tdefs:%'").bind(now() - TROPHY_DEFS_MAX_AGE_MS),
 			d.prepare("DELETE FROM challenges WHERE expires_at < ?").bind(now()),
 			d.prepare("DELETE FROM ids WHERE fetched_at < ?").bind(now() - 7 * 86400_000),
 		]);

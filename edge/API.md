@@ -157,10 +157,11 @@ returns both (newest activity first, at most 4).
 - `rarity.grade`: Sony's own grade, `ultra_rare`, `very_rare`, `rare` or `common`; `earnedRate` is the % of players who earned it. `progress` is set only for progress
   trophies (PS5): `{ current, target, rate, updatedAt }`.
 - `404 NO_TROPHY_LIST`: the player has no trophy list for that game (not played, or the game has none).
-- **Cost.** Trophy names are cached globally (once per game for everyone). The player's state is reused until
-  their trophy list changes or a day passes, so a repeat call is free. A cold call is 1 Sony request
-  (2 if nobody has looked at that game before), plus 1 if the game wasn't linked to its trophy list yet.
-  Cold calls count toward the fair-use limit.
+- **Cost.** Trophy names are cached globally (once per game for everyone, refetched when the game's trophy
+  set changes and otherwise every 90 days). The player's state is reused until their trophy list
+  changes or a day passes, so a repeat call is free. A cold call is 1 Sony request per trophy list
+  (3 if nobody has looked at that game before: the list's trophies and its groups are two more), plus 1 if
+  the game wasn't linked to its trophy list yet. Cold calls count toward the fair-use limit.
 
 ## GET /v1/psn/games/{game}
 
