@@ -82,6 +82,51 @@ export class Scheduler {
 		return { kind: "wait", ms: wait };
 	}
 
+	/**
+	 * All-or-nothing admission for a background job that needs `n` requests: takes every slot
+	 * now, or none. Deciding call by call lets a job start that can't finish: the calls that got
+	 * a slot still reach Sony, the rest are refused, and the job's answers are thrown away.
+	 * Returns the account to use for each request, or null when the budget above the reserve
+	 * can't cover the whole job. Slots that end up unused go back with release().
+	 */
+	reserveBackground(n: number, now: number): string[] | null {
+		const ready = [...this.accounts.values()].filter((a) => !a.dead && a.cooldownUntil <= now);
+		for (const a of ready) this.refill(a, now);
+		const left = new Map(ready.map((a) => [a.id, a.tokens]));
+		const slots: string[] = [];
+		for (let i = 0; i < n; i++) {
+			let best: string | undefined;
+			for (const [id, tokens] of left) if (best === undefined || tokens > left.get(best)!) best = id;
+			if (best === undefined || left.get(best)! < this.o.reserve + 1) return null;
+			left.set(best, left.get(best)! - 1);
+			slots.push(best);
+		}
+		for (const id of slots) {
+			const a = this.accounts.get(id)!;
+			a.tokens -= 1;
+			a.requests++;
+		}
+		return slots;
+	}
+
+	/**
+	 * The most slots reserveBackground() can ever grant at once: what full buckets hold above the
+	 * reserve, over the accounts that are usable now. A job that needs more than this can only
+	 * prepay this many; its remaining requests are admitted one by one as the buckets refill.
+	 */
+	backgroundCapacity(now: number): number {
+		const usable = [...this.accounts.values()].filter((a) => !a.dead && a.cooldownUntil <= now).length;
+		return usable * Math.max(0, Math.floor(this.o.burst - this.o.reserve));
+	}
+
+	/** Hand back a slot that reserveBackground() gave out and the job did not use. */
+	release(id: string) {
+		const a = this.accounts.get(id);
+		if (!a) return;
+		a.tokens = Math.min(this.o.burst, a.tokens + 1);
+		a.requests = Math.max(0, a.requests - 1);
+	}
+
 	cooldown(id: string, until: number) {
 		const a = this.accounts.get(id);
 		if (a) a.cooldownUntil = Math.max(a.cooldownUntil, until);
@@ -109,6 +154,25 @@ export class Scheduler {
 			t += a.tokens;
 		}
 		return Math.floor(t);
+	}
+}
+
+/**
+ * The Sony requests of one player fetch: counts them, and holds the slots a background fetch
+ * paid for before it started (Scheduler.reserveBackground).
+ */
+export class Grant {
+	/** requests made so far, retries included */
+	used = 0;
+	constructor(private slots: string[] = []) {}
+	/** The account to use for the next request, or undefined once the prepaid slots are spent. */
+	take(): string | undefined {
+		this.used++;
+		return this.slots.pop();
+	}
+	/** Slots that were paid for and never used. */
+	rest(): string[] {
+		return this.slots.splice(0);
 	}
 }
 
