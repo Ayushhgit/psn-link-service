@@ -45,7 +45,13 @@ export interface LookupOptions {
 	lane: Lane;
 	/** hashed API key id, for the fair-use quota (interactive only) */
 	keyId?: string;
+	/** fetch from Sony even if this player was fetched moments ago (the stored copy turned out to be unreadable) */
+	force?: boolean;
 }
+/** The views a player fetch produces, other than presence (which has its own, shorter-lived fetch). */
+export type StatsView = "card" | "games" | "trophies";
+/** One view of a player; or `storedAt` alone when it was fetched moments ago and is in D1 for the caller to read. */
+export type ViewAnswer = { value: Views[StatsView]; fetchedAt: number } | { storedAt: number };
 
 interface StoredTokens {
 	access: string;
@@ -61,6 +67,9 @@ interface Account {
 	refreshing?: Promise<string>;
 	lastError?: { kind: string; message: string; at: string };
 }
+
+/** A player fetched this recently is not fetched again: the stored copy is as fresh as `fresh=1` promises. */
+const RECENT_FETCH_MS = 60_000;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const asPsn = (e: unknown) => (e instanceof PsnError ? e : new PsnError("unknown", (e as Error)?.message ?? String(e)));
@@ -115,6 +124,8 @@ export class PsnGateway extends DurableObject<Env> {
 		psnCalls: {} as Record<string, number>,
 		lookups: { interactive: 0, background: 0 },
 		coalesced: 0,
+		/** lookups answered from a copy stored moments earlier, without calling Sony */
+		reused: 0,
 		quotaRejected: 0,
 		backgroundSkipped: 0,
 		trophyLinkCalls: 0,
@@ -376,6 +387,7 @@ export class PsnGateway extends DurableObject<Env> {
 			console.error("loading trophy links failed", e);
 		}
 		const views = buildViews(bundle, links);
+		await this.store(accountId, views);
 		this.ctx.waitUntil(
 			(async () => {
 				await recordCatalog(bundle.games ?? []);
@@ -427,6 +439,56 @@ export class PsnGateway extends DurableObject<Env> {
 		} finally {
 			this.linking.delete(bundle.accountId);
 		}
+	}
+
+	/** accountId -> when its views were last stored in D1 by this object */
+	private storedAt = new Map<string, number>();
+
+	/**
+	 * Store a fresh set of views. The gateway does this itself, not the Worker that asked: the
+	 * Worker then receives only the one view it needs instead of all four, and a second isolate
+	 * asking about the same player moments later can be pointed at the stored copy.
+	 * A failed write only means the next request fetches again; the answer in hand is still good.
+	 */
+	private async store(accountId: string, views: Views) {
+		try {
+			await writeViews(accountId, views);
+			if (this.storedAt.size >= 5000) this.storedAt.clear();
+			this.storedAt.set(accountId, Date.now());
+		} catch (e) {
+			console.error("storing views failed", accountId, e);
+		}
+	}
+
+	private storedRecently(accountId: string): number | null {
+		const at = this.storedAt.get(accountId);
+		return at !== undefined && Date.now() - at < RECENT_FETCH_MS ? at : null;
+	}
+
+	/**
+	 * One view of a player for a waiting user, fetched from Sony unless that happened moments
+	 * ago. Isolates each keep their own 60 s copy of what they read, so one that still holds an
+	 * old copy would otherwise repeat a fetch another isolate has just finished.
+	 */
+	async view(accountId: string, kind: StatsView, opts: LookupOptions): Promise<Result<ViewAnswer>> {
+		const storedAt = opts.force ? null : this.storedRecently(accountId);
+		if (storedAt !== null) {
+			this.counters.reused++;
+			return { ok: true, data: { storedAt } };
+		}
+		const r = await this.stats(accountId, opts);
+		if (!r.ok) return r;
+		return { ok: true, data: { value: r.data[kind], fetchedAt: Date.parse(r.data.fetchedAt) || Date.now() } };
+	}
+
+	/** Background refresh of a player's stored views. Nothing is sent back: the caller reads D1. */
+	async refresh(accountId: string): Promise<Result<null>> {
+		if (this.storedRecently(accountId) !== null) {
+			this.counters.reused++;
+			return { ok: true, data: null };
+		}
+		const r = await this.stats(accountId, { lane: "background" });
+		return r.ok ? { ok: true, data: null } : r;
 	}
 
 	/**

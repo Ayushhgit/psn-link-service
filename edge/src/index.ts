@@ -3,7 +3,7 @@ import { Hono, type Context } from "hono";
 import { aboutMeContainsCode, generateCode } from "../../src/link/codes.ts";
 import { NP_COMM_ID_RE, ONLINE_ID_RE, trophyServiceOf, type Presence, type TrophyListDefs, type UserTrophyList } from "../../src/psn/client.ts";
 import type { PsnErrorKind } from "../../src/psn/errors.ts";
-import { db, l1Size, readKey, readView, trophyDefsKey, userTrophiesKey, writeKeys, writePresence, writeViews, type ViewKind } from "./cache.ts";
+import { db, forgetViews, l1Size, readKey, readView, rememberView, trophyDefsKey, userTrophiesKey, writeKeys, writePresence, type ViewKind } from "./cache.ts";
 import { getGame, resolveGameId, safeDecode } from "./catalog.ts";
 import type { PsnGateway, Result } from "./gateway.ts";
 import { buildGameTrophies, userListFresh } from "./trophies.ts";
@@ -122,8 +122,9 @@ function revalidate(c: Context<AppEnv>, accountId: string) {
 	if (bgRecent.size > 1000) bgRecent.clear();
 	c.executionCtx.waitUntil(
 		(async () => {
-			const r = await gateway().stats(accountId, { lane: "background" });
-			if (r.ok) await writeViews(accountId, r.data);
+			// The gateway stores what it fetches. This isolate's copies are now the old ones: drop them.
+			const r = await gateway().refresh(accountId);
+			if (r.ok) forgetViews(accountId);
 		})().catch((e) => console.error("background refresh failed", accountId, e)),
 	);
 }
@@ -144,14 +145,24 @@ async function getView<K extends Exclude<ViewKind, "presence">>(c: Context<AppEn
 		return { value: cached.value, meta: meta("stale", cached.fetchedAt, { revalidating: true }) };
 	}
 
-	const r = await gateway().stats(accountId, { lane: "interactive", keyId: c.get("keyId") });
+	const opts = { lane: "interactive" as const, keyId: c.get("keyId") };
+	let r = await gateway().view(accountId, kind, opts);
+	if (r.ok && "storedAt" in r.data) {
+		// Fetched moments ago for another isolate and already in D1: read that instead of asking Sony again.
+		forgetViews(accountId);
+		const stored = await readView<Views[K]>(kind, accountId);
+		if (stored) return { value: stored.value, meta: meta("hit", stored.fetchedAt) };
+		r = await gateway().view(accountId, kind, { ...opts, force: true });
+	}
 	if (!r.ok) {
 		if (cached && age < STALE_MAX_MS && RETRYABLE.has(r.error.kind)) return { value: cached.value, meta: meta("stale", cached.fetchedAt) };
 		unwrap(r);
 	}
-	const views = (r as { ok: true; data: Views }).data;
-	await writeViews(accountId, views);
-	return { value: views[kind], meta: meta("miss", Date.parse(views.fetchedAt)) };
+	// The gateway has stored all four views; this isolate keeps the one it was sent and forgets its older copies of the rest.
+	const got = (r as { ok: true; data: { value: Views[K]; fetchedAt: number } }).data;
+	forgetViews(accountId);
+	rememberView(kind, accountId, got.value, got.fetchedAt);
+	return { value: got.value, meta: meta("miss", got.fetchedAt) };
 }
 
 async function getPresence(c: Context<AppEnv>, accountId: string): Promise<{ value: Views["presence"]; meta: Meta }> {
